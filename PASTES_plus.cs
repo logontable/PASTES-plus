@@ -64,7 +64,7 @@ namespace PASTES_plus
 {
     static class Program
     {
-        public const string VERSION = "V2.4";
+        public const string VERSION = "V2.5";
 
         #region 01 프로그램 시작과 종료
         // 역할: 감시 프로세스와 엔진을 띄우고 끝낸다. 로그온할 때 자동 시작하는 등록도 여기 있다.
@@ -2400,9 +2400,11 @@ namespace PASTES_plus
                 _escCancelRequested = false;
                 IsWorkflowRunning = true;
                 RefreshTray();
-                if (!TryPrepareSend(_rep, _pressAt, ref _scope, ref _fallbackUsed, ref _quietExit)) return;
+                string cls = WindowClass(fg), title = WindowTitle(fg);
+                bool toPhone = IsPhoneLinkWindow(cls, title);
+                if (!TryPrepareSend(_rep, _pressAt, !toPhone, ref _scope, ref _fallbackUsed, ref _quietExit)) return;
 
-                _rep.Begin(_scope.Count);
+                _rep.Begin(_scope.Count, toPhone ? Math.Min(_scope.Count, PHONE_LINK_MAX) : _scope.Count);
                 // 시작 알림이 뜰 틈을 준다. 알림을 껐으면 짧게
                 int settle = !NotificationsEnabled ? 10
                            : _profile == PerfProfile.Turbo ? 20
@@ -2420,13 +2422,12 @@ namespace PASTES_plus
                 Log("--- Send Batch Workflow Start ---");
                 if (fg == IntPtr.Zero) { _rep.Why = "다른 창으로 바뀌었습니다"; return; }
 
-                string cls = WindowClass(fg), title = WindowTitle(fg);
                 string fgProcName = GetWindowProcessName(fg);
 
                 if (IsKakaoWindow(fgProcName, cls)) {
                     Log("Mode: KakaoTalk Batch Send (Proc=" + fgProcName + ", Cls=" + cls + ")");
                     SendKakaoBatch(fg, title, _scope, _fallbackUsed, _rep, workflowSw, ref _sentPaths, ref _wfOk);
-                } else if (IsPhoneLinkWindow(cls, title)) {
+                } else if (toPhone) {
                     Log("Mode: Phone Link Batch Send (CF_HDROP Clipboard Paste)");
                     SendPhoneLinkBatch(fg, _scope, _fallbackUsed, _rep, workflowSw, ref _sentPaths, ref _wfOk);
                 } else {
@@ -2445,10 +2446,10 @@ namespace PASTES_plus
             }
         }
 
-        // 보낼 사진을 정하고 저장, 취소, 10장 확인, 복사해 둔 사진까지 살핀다. false = 이미 안내했고 여기서 끝낸다
+        // 보낼 사진을 정하고 저장, 취소, 10장 확인, 복사해 둔 사진까지 살핀다. askMany = 10장 확인을 한다(2장씩 붙이는 휴대폰 연결은 하지 않는다). false = 이미 안내했고 여기서 끝낸다
         [HandleProcessCorruptedStateExceptions]
         [SecurityCritical]
-        private static bool TryPrepareSend(SendReport _rep, DateTime pressAt, ref System.Collections.Generic.List<string> _scope, ref bool fallbackUsed, ref bool quietExit) {
+        private static bool TryPrepareSend(SendReport _rep, DateTime pressAt, bool askMany, ref System.Collections.Generic.List<string> _scope, ref bool fallbackUsed, ref bool quietExit) {
             // 보낼 사진을 지금 정한다. 이 뒤에 복원하거나 새로 모은 사진은 이번에 보내지도 지우지도 않는다
             System.Collections.Generic.List<string> scope;
             lock (_accumLock) { scope = new System.Collections.Generic.List<string>(_accumulatedImagePaths); _saveFailed.Clear(); }
@@ -2471,7 +2472,7 @@ namespace PASTES_plus
                 return false;   // 자리는 finally에서 돌려준다
             }
 
-            if (NeedsSecondPress(scope, pressAt)) { quietExit = true; return false; }
+            if (askMany && NeedsSecondPress(scope, pressAt)) { quietExit = true; return false; }
             if (scope.Count > 0) return true;
 
             // 모아 둔 사진이 없으면 복사해 둔 사진 한 장을 보낸다
@@ -2649,8 +2650,15 @@ namespace PASTES_plus
             public bool Sounded;
             public string Why;        // 따로 알리지 않고 끝날 때의 이유
             public string CloseHint;  // 다음 행동 앞에 붙일 말
-            public void Begin(int count) { _started = true; _count = count; Active = true; Notices.Post(NoticeKind.Sending, count + "장 보내는 중", "대화방을 그대로 두세요", 0); }
+            public void Begin(int count, int now = 0) { _started = true; _count = count; Active = true; Notices.Post(NoticeKind.Sending, (now > 0 ? now : count) + "장 보내는 중", "대화방을 그대로 두세요", 0); }
             public void Sent(int count, string where) { if (_reported) return; _reported = true; Notices.Post(NoticeKind.Sent, count + "장 보냈습니다", where, 2000); }
+            // 휴대폰 연결: 입력 칸에 붙이기만 했다. 보내기는 사용자가 누른다
+            public void Attached(int count, int left) {
+                if (_reported) return;
+                _reported = true;
+                if (left > 0) Notices.Post(NoticeKind.Sent, count + "장 붙였습니다. " + left + "장 남음", "붙은 사진을 보낸 뒤 " + KeyObj(SendKeyName()) + " 다시 누르세요", 4000);
+                else Notices.Post(NoticeKind.Sent, count + "장 붙였습니다", "휴대폰 연결", 2000);
+            }
             // 실패가 아닌 짧은 안내로 끝낸다
             public void End(string title, string text, int ms) { _reported = true; Notices.Post(NoticeKind.Warn, title, text, ms, true, true); }
             public void StillSaving(int count) { End("사진 " + count + "장을 아직 저장하는 중입니다", "잠시 뒤 " + KeyObj(SendKeyName()) + " 다시 누르세요", 1800); }
@@ -3026,7 +3034,9 @@ namespace PASTES_plus
         // 시작점: SendPhoneLinkBatch, IsPhoneLinkWindow(창 판정)
         // 주의: 붙여넣기 직전에 클립보드가 바뀌어 넣어 둔 사진 목록이 아니면 보내지 않는다.
 
-        // 휴대폰 연결: 파일 목록을 클립보드에 넣고 Ctrl+V. 받았는지는 알 수 없어 앞 창이 그대로였는지만 본다
+        private const int PHONE_LINK_MAX = 2;   // 휴대폰 연결은 사진을 한 번에 2장까지만 받고, 넘친 것은 알리지 않고 버린다
+
+        // 휴대폰 연결: 앞의 2장만 클립보드에 넣고 Ctrl+V. 나머지는 대기열에 남아 다음 F4에 이어 간다. 받았는지는 알 수 없어 앞 창이 그대로였는지만 본다
         [HandleProcessCorruptedStateExceptions]
         [SecurityCritical]
         private static void SendPhoneLinkBatch(IntPtr fg, System.Collections.Generic.List<string> _scope, bool _fallbackUsed, SendReport _rep, Stopwatch workflowSw, ref System.Collections.Generic.List<string> _sentPaths, ref bool _wfOk) {
@@ -3050,6 +3060,8 @@ namespace PASTES_plus
                 return;
             }
             if (missingCount > 0) Log(string.Format("A1/C2 PhoneLink: {0} permanently-missing files skipped (external delete).", missingCount));
+            int left = Math.Max(0, includedCount - PHONE_LINK_MAX);
+            if (left > 0) _sentPaths.RemoveRange(PHONE_LINK_MAX, left);
 
             // 클립보드를 백업하거나 되돌리지 않는다. Win+Shift+S 직후 클립보드를 읽다가 메모리 접근 오류(0xC0000005)로 프로그램이 꺼진 일이 있었다.
             if (CancelledBeforeExternal(_fallbackUsed, _scope, "phonelink-clipboard")) return;
@@ -3087,6 +3099,7 @@ namespace PASTES_plus
                 if (pasteSent && VerifyTargetActive(fg, targetPid)) {
                     _wfOk = true;
                     Log("Phone Link Batch Send: foreground retained — auto-clearing (recall via Ctrl+Z).");
+                    _rep.Attached(_sentPaths.Count, left);   // 여기서 알렸으므로 SucceedSend는 소리와 통계만 맡는다
                     SucceedSend(_rep, _sentPaths.Count, "휴대폰 연결", workflowSw);
                 } else if (!pasteSent) {   // 다시 누르라고 권하지 않는다. 일부가 들어갔으면 두 번 붙을 수 있다
                     Log("Phone Link Batch Send: Ctrl+V not fully accepted — queue preserved.");
@@ -5464,7 +5477,7 @@ namespace PASTES_plus
                 string cap = CaptureKeyName(), clip = ClipboardKeyName(), send = SendKeyName(), dash = DashHotkey == 0 ? "" : DashboardKeyName();
                 _rows.Add(new string[] { "화면 캡처", cap, "화면에서 필요한 곳을 끌어서 고르면 대기열에 모입니다. 최대 " + MAX_QUEUE + "장까지 모을 수 있습니다." });
                 _rows.Add(new string[] { "복사한 사진 모으기", clip, "브라우저에서 사진을 복사(Ctrl+C)한 뒤 누르면 대기열에 모입니다." });
-                _rows.Add(new string[] { "모두 보내기", send, "카카오톡 대화방이나 휴대폰 연결의 대화에서 누르면 모은 사진을 순서대로 보냅니다. " + CONFIRM_COUNT + "장 이상이면 한 번 더 눌러야 보냅니다.\n휴대폰 연결에는 사진이 한 번에 2장까지만 붙습니다. 3장부터는 2장씩 나눠서 모아 보내세요." });
+                _rows.Add(new string[] { "모두 보내기", send, "카카오톡 대화방에서 누르면 모은 사진을 순서대로 보냅니다. " + CONFIRM_COUNT + "장 이상이면 한 번 더 눌러야 보냅니다.\n휴대폰 연결에는 한 번에 2장씩 입력 칸에 붙습니다. 붙은 사진을 보낸 뒤 " + KeyObj(send) + " 다시 누르면 다음 2장이 붙습니다." });
                 _rows.Add(new string[] { "대시보드 열기", dash, (dash == "" ? "" : "크롬·엣지·웨일, 카카오톡, 휴대폰 연결, 바탕화면에서 누릅니다. ") + (DoubleSpaceDashboardEnabled ? "글을 쓰는 중이 아닐 때 Space를 빠르게 두 번 눌러도 열립니다. 엑셀에서는 Space로 열리지 않습니다. " : "") + "트레이 아이콘을 눌러도 됩니다. 바깥을 누르거나 Esc를 누르면 닫힙니다." });
                 _rows.Add(new string[] { "대시보드에서", "", "← → 또는 마우스 휠: 사진 고르기\nShift + ← →, 끌기: 순서 바꾸기\nSpace, 두 번 누르기: 크게 보기\n사진의 X: 그 사진 지우기\nCtrl + 클릭, Shift + 클릭, Ctrl + 끌기, Ctrl + A: 여러 장 고르기\nDelete: 고른 사진 모두 지우기\nCtrl + Z: 마지막에 지운 사진 되돌리기\n" + send + ": 대시보드 닫기. 대화방에서 한 번 더 누르면 전송" });
                 _rows.Add(new string[] { "모두 비우기", "Shift + " + send, "모아 둔 사진을 모두 비웁니다." });
